@@ -21,6 +21,8 @@ import {
   Check,
   Landmark,
   Trash2,
+  Pencil,
+  X,
 } from "lucide-react";
 import { useApp, estEchuPour } from "../../context/AppContext";
 import { useToast } from "../../context/ToastContext";
@@ -32,12 +34,12 @@ import Encaissement from "../paiements/Encaissement";
 /**
  * Un loyer est-il soldé : plus rien à encaisser sur ce mois ?
  *
- * Le seuil est le loyer seul. Une charge — ordures ménagères, eau — ne crée
- * pas une dette si elle n'a pas été facturée, or elle est justement ce que le
- * propriétaire saisit à l'encaissement et pas avant.
+ * Le seuil est le dû du mois, loyer et charges compris : tant qu'il reste une
+ * charge à régler, le mois n'est pas soldé.
  */
-function estSolde(loyer, couvert) {
-  return loyerSeul(loyer) > 0 && couvert >= loyerSeul(loyer);
+function estSolde(loyer, paye) {
+  const du = Number(loyer?.montantDu) || loyerSeul(loyer);
+  return du > 0 && paye >= du;
 }
 
 /** Le loyer seul d'un mois, hors charges. */
@@ -48,21 +50,6 @@ function loyerSeul(loyer) {
 function montantPoste(loyer, poste) {
   if (loyer[poste] !== undefined) return Number(loyer[poste]) || 0;
   return poste === "loyer" ? Number(loyer.montantDu) || 0 : 0;
-}
-
-/**
- * La part d'une affectation qui couvre le loyer, et non une charge.
- *
- * Même règle que la liste des locataires : une charge réglée ne solde pas un
- * loyer. Sans détail — anciens encaissements — on retombe sur le montant
- * entier, plafonné au loyer du mois.
- */
-function couvertParLoyer(affectation, loyer) {
-  const detail = affectation?.detail;
-  if (detail && typeof detail.loyer === "number") {
-    return Math.max(0, Math.min(Number(affectation.montant) || 0, detail.loyer));
-  }
-  return Math.max(0, Math.min(Number(affectation?.montant) || 0, loyer));
 }
 
 export default function Compte() {
@@ -84,7 +71,7 @@ export default function Compte() {
 const [moisARegler, setMoisARegler] = useState(null);
   const [aSupprimer, setASupprimer] = useState(null);
   const { addToast } = useToast();
-  const { ajouterMois, removeLoyer } = useApp();
+  const { ajouterMois, removeLoyer, modifierCharges } = useApp();
 
   // La route « /locataires/:id » est appelée avec deux sortes d'identifiants :
   // le bail depuis la liste des locataires (le compte est la carte du bail) et
@@ -101,24 +88,16 @@ const [moisARegler, setMoisARegler] = useState(null);
   // Solde cumulé : on additionne chaque mois au précédent, dans l'ordre
   // chronologique. Pas de variable partagée entre deux rendus.
   //
-  // Deux règles, identiques à la liste des locataires :
-  //  - le cumul porte sur le **loyer seul**, jamais sur les charges ;
-  //  - un mois **non échu** n'ajoute rien au cumul. Il reste visible dans le
-  //    relevé, mais il n'est pas dû : le 1er du mois, il commence à compter.
+  // La dette porte sur le loyer **et** les charges du mois, moins ce qui lui a
+  // été imputé. Un mois **non échu** n'ajoute rien : il reste visible dans le
+  // relevé, mais il n'est pas encore dû.
   const lignes = useMemo(() => {
     if (!bail) return [];
-const payeParLoyer = new Map();
-    // Chaque affectation est gardée avec son détail : la part « Loyer » de
-    // chaque versement est plafonnée séparément, comme dans soldeBail.
-    const affectationsParLoyer = new Map();
+    // Ce qui a été imputé à chaque mois, versements cumulés.
+    const payeParLoyer = new Map();
     for (const p of paiementsDe(bail.id)) {
       for (const a of p.allocations || []) {
-        payeParLoyer.set(
-          a.loyerId,
-          (payeParLoyer.get(a.loyerId) || 0) + Number(a.montant || 0)
-        );
-        if (!affectationsParLoyer.has(a.loyerId)) affectationsParLoyer.set(a.loyerId, []);
-        affectationsParLoyer.get(a.loyerId).push(a);
+        payeParLoyer.set(a.loyerId, (payeParLoyer.get(a.loyerId) || 0) + Number(a.montant || 0));
       }
     }
     return loyersDe(bail.id).reduce((acc, l) => {
@@ -126,29 +105,19 @@ const payeParLoyer = new Map();
       const precedent = acc.length ? acc[acc.length - 1].solde : 0;
       const echu = estEchuPour(l, bail);
       const loyer = loyerSeul(l);
-      // Une charge réglée ce mois-là ne solde pas ce loyer : seules les lignes
-      // « Loyer » du détail y contribuent.
-      const couvert = Math.min(
-        (affectationsParLoyer.get(l.id) || []).reduce(
-          (s, a) => s + couvertParLoyer(a, loyer),
-          0
-        ),
-        loyer
-      );
+      // Ce qui reste à payer sur ce mois : son dû (loyer et charges) moins ce
+      // qui lui a été imputé.
+      const restant = Math.max(0, (Number(l.montantDu) || loyer) - paye);
       acc.push({
         loyer: l,
         paye,
         echu,
         // Une charge a été réglée en plus du loyer : c'est ce qui distingue
-        // « à jour » d'« à jour (charges comprises) ».
+        // « à jour » d'« à jour + charges ».
         avecCharges: paye > loyer,
-        // Ce que le versement a réellement couvert du loyer de ce mois.
-        couvert,
-        // Un mois non échu ne pèse pas encore sur le cumul : le 1er novembre,
-        // novembre commence à compter.
         // Le reste dû de ce seul mois : c'est ce que la colonne Solde affiche.
-        reste: echu ? loyer - couvert : 0,
-        solde: precedent + (echu ? loyer - couvert : 0),
+        reste: echu ? restant : 0,
+        solde: precedent + (echu ? restant : 0),
       });
       return acc;
     }, []);
@@ -156,6 +125,9 @@ const payeParLoyer = new Map();
 
   // Le mois suivant à ouvrir, pour un paiement d'avance.
   const [occupe, setOccupe] = useState(false);
+  // Ligne en cours d'édition : ses charges, avant enregistrement.
+  const [edition, setEdition] = useState(null);
+  const [enregistrement, setEnregistrement] = useState(false);
   const moisSuivant = useMemo(() => {
     if (lignes.length === 0) return bail?.dateDebut ? bail.dateDebut.slice(0, 7) : null;
     const dernier = lignes.at(-1).loyer.periode;
@@ -174,7 +146,7 @@ const payeParLoyer = new Map();
 
   // Le bouton « Encaisser » se positionne sur le premier mois non soldé.
   const premierMoisDu = useMemo(() => {
-    const impaye = lignes.find(({ loyer, couvert }) => !estSolde(loyer, couvert));
+    const impaye = lignes.find(({ loyer, paye }) => !estSolde(loyer, paye));
     return impaye?.loyer.periode || lignes.at(-1)?.loyer.periode || null;
   }, [lignes]);
 
@@ -187,6 +159,27 @@ const payeParLoyer = new Map();
       res?.ok === false ? res.erreur || "Le mois n'a pas pu être ajouté" : `${periodeToLabel(moisSuivant)} ajouté`,
       res?.ok === false ? "error" : "success"
     );
+  };
+
+  const commencerEdition = (loyer) =>
+    setEdition({
+      loyerId: loyer.id,
+      valeurs: Object.fromEntries(
+        postes.filter((p) => p.key !== "loyer").map((p) => [p.key, String(Number(loyer[p.key]) || 0)])
+      ),
+    });
+
+  const enregistrerEdition = async () => {
+    if (!edition) return;
+    setEnregistrement(true);
+    const res = await modifierCharges(edition.loyerId, edition.valeurs);
+    setEnregistrement(false);
+    if (res?.ok === false) {
+      addToast(res.erreur || "Les charges n'ont pas pu être enregistrées", "error");
+      return;
+    }
+    setEdition(null);
+    addToast("Charges enregistrées", "success");
   };
 
   const supprimer = async () => {
@@ -210,28 +203,19 @@ const payeParLoyer = new Map();
   // l'horizon, pas seulement ce qui est exigible aujourd'hui.
   const soldeAffiche = bail ? soldesParBail.get(bail.id) ?? 0 : 0;
   // Mois échus où le loyer n'est pas entièrement couvert : le nombre de dettes.
-  const nbMoisDus = lignes.filter((l) => l.echu && loyerSeul(l.loyer) - Math.min(l.couvert, loyerSeul(l.loyer)) > 0).length;
+  const nbMoisDus = lignes.filter((l) => l.reste > 0).length;
 
   // Totaux du relevé.
   //
-  // `totalDu` : les loyers des mois **échus** — sinon la ligne TOTAL
-  // contredirait la colonne Solde juste au-dessus.
-  // `totalCouvert` : ce que les versements couvrent réellement de ces loyers,
-  //   chaque versement étant plafonné au loyer de son mois. C'est cette valeur
-  //   qui entre dans le solde ; les charges réglées ne réduisent pas le dû.
+  // `soldeReleve` : ce qui reste dû sur les mois échus, loyer et charges
+  //   compris. C'est la dette affichée en haut de la fiche.
   // `totalPaye` : les versements bruts, charges comprises — c'est la colonne
   //   « Paiement » du relevé, elle dit ce qui est entré en caisse.
-  const totalDu = lignes.reduce((s, l) => s + (l.echu ? loyerSeul(l.loyer) : 0), 0);
-  const totalCouvert = lignes.reduce(
-    (s, l) => s + (l.echu ? Math.min(l.couvert, loyerSeul(l.loyer)) : 0),
-    0
-  );
+  const soldeReleve = lignes.reduce((s, l) => s + l.reste, 0);
   const totalPaye = lignes.reduce((s, l) => s + l.paye, 0);
   // La colonne « Total » additionne les lignes telles qu'elles s'affichent :
   // loyer et charges de chaque mois, mois à venir compris.
   const totalFacture = lignes.reduce((s, l) => s + (Number(l.loyer.montantDu) || 0), 0);
-  // Jamais négatif : payer plus que son loyer laisse le locataire à jour.
-  const soldeReleve = Math.max(0, totalDu - totalCouvert);
 
   if (!bail) {
     return (
@@ -377,26 +361,42 @@ const payeParLoyer = new Map();
                 </tr>
               </thead>
               <tbody>
-                {lignes.map(({ loyer, paye, couvert, reste, echu, avecCharges }) => (
+                {lignes.map(({ loyer, paye, reste, echu, avecCharges }) => (
                   <tr
                     key={loyer.id}
-                    className={estSolde(loyer, couvert) ? "" : "cag-ligne-cliquable"}
-                    onClick={() => !estSolde(loyer, couvert) && setMoisARegler(loyer.periode)}
+                    className={estSolde(loyer, paye) || edition?.loyerId === loyer.id ? "" : "cag-ligne-cliquable"}
+                    onClick={() => !estSolde(loyer, paye) && edition?.loyerId !== loyer.id && setMoisARegler(loyer.periode)}
                     title={
-                      estSolde(loyer, couvert)
+                      estSolde(loyer, paye)
                         ? undefined
                         : `Encaisser ${periodeToLabel(loyer.periode)}`
                     }
                   >
                     <td className="cag-muted">{loyer.dateDebut ? formatDate(loyer.dateDebut) : "—"}</td>
                     <td title={periodeToLabel(loyer.periode)}>{periodeToCourt(loyer.periode)}</td>
-                    {postes.map((p) => (
-                      <td key={p.key} className={`num ${montantPoste(loyer, p.key) ? "" : "vide"}`}>
-                        {montantPoste(loyer, p.key) > 0
-                          ? formatMoney(montantPoste(loyer, p.key))
-                          : "—"}
-                      </td>
-                    ))}
+                    {postes.map((p) =>
+                      edition?.loyerId === loyer.id && p.key !== "loyer" ? (
+                        <td key={p.key} className="num" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="number"
+                            min="0"
+                            step="100"
+                            className="input montant"
+                            value={edition.valeurs[p.key] ?? ""}
+                            onChange={(e) =>
+                              setEdition((ed) => ({ ...ed, valeurs: { ...ed.valeurs, [p.key]: e.target.value } }))
+                            }
+                            aria-label={`${p.label} ${periodeToLabel(loyer.periode)}`}
+                          />
+                        </td>
+                      ) : (
+                        <td key={p.key} className={`num ${montantPoste(loyer, p.key) ? "" : "vide"}`}>
+                          {montantPoste(loyer, p.key) > 0
+                            ? formatMoney(montantPoste(loyer, p.key))
+                            : "—"}
+                        </td>
+                      )
+                    )}
                     <td className="num cag-strong">{formatMoney(loyer.montantDu)}</td>
                     <td className={`num ${paye ? "" : "vide"}`}>{paye ? formatMoney(paye) : "—"}</td>
                     <td className="num">
@@ -421,6 +421,48 @@ const payeParLoyer = new Map();
                       )}
                     </td>
                     <td className="actions">
+                      {edition?.loyerId === loyer.id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-small btn-success"
+                            disabled={enregistrement}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              enregistrerEdition();
+                            }}
+                            title="Enregistrer les charges"
+                            aria-label="Enregistrer les charges"
+                          >
+                            <Check size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-small btn-secondary"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEdition(null);
+                            }}
+                            title="Annuler"
+                            aria-label="Annuler la modification"
+                          >
+                            <X size={13} />
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-small btn-secondary"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            commencerEdition(loyer);
+                          }}
+                          title={`Modifier les charges de ${periodeToLabel(loyer.periode)}`}
+                          aria-label={`Modifier les charges de ${periodeToLabel(loyer.periode)}`}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-small btn-danger"

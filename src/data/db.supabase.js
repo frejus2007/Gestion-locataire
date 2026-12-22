@@ -496,6 +496,39 @@ export async function genererLoyersDepuis(bailId, periodeDebut, periodeFin = nul
  * Supprime un loyer seul. Refusé par la base si un paiement le porte déjà : le
  * mois appartient alors à l'historique.
  */
+/**
+ * Modifie les charges d'un mois, en base. Le loyer n'est jamais modifié ici : il
+ * vient du bail. Le dû du mois est recalculé, sans jamais descendre sous ce qui a
+ * déjà été encaissé pour ce mois.
+ *
+ * @param {string} loyerId
+ * @param {object} charges  eau, electricite, ordures, degats, autre1, autre2
+ */
+export async function modifierChargesLoyer(loyerId, charges) {
+  const loyer = verifier(await supabase.from("loyers").select("*").eq("id", loyerId).single());
+  if (!loyer) throw new Error("Ce mois est introuvable");
+
+  const postes = {};
+  for (const cle of POSTES_FRAIS) {
+    if (cle === "loyer") continue;
+    postes[cle] = Math.max(0, Math.round(Number(charges?.[cle]) || 0));
+  }
+
+  const affectations = verifier(
+    await supabase.from("paiement_allocations").select("montant").eq("loyer_id", loyerId)
+  );
+  const paye = affectations.reduce((s, a) => s + (Number(a.montant) || 0), 0);
+
+  const montantDu = Math.max((Number(loyer.loyer) || 0) + totalPostes(postes), paye);
+  verifier(
+    await supabase
+      .from("loyers")
+      .update(versBaseLigne({ ...postes, montantDu, statut: statutPour(paye, montantDu) }))
+      .eq("id", loyerId)
+  );
+  return { id: loyerId };
+}
+
 export async function deleteLoyer(id) {
   await appeler("supprimer_loyer", { p_id: id });
   return { ok: true };

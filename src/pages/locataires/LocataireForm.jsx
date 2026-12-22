@@ -16,7 +16,7 @@ import { Save, X, Users, LogOut } from "lucide-react";
 import { useApp } from "../../context/AppContext";
 import { useToast } from "../../context/ToastContext";
 import { Card, Field, TextInput, Select, ErrorBanner, EmptyState, ChoixCaution } from "../../components/ui";
-import { formatMoney, periodeCourante } from "../../utils/format";
+import { periodeCourante } from "../../utils/format";
 
 const LOT_NEUF = "__nouveau__";
 
@@ -117,7 +117,6 @@ export default function LocataireForm() {
   // lui qui est imprimé sur la quittance. On le lit donc sur le lot du bail.
   const lotDuBail = bailDuLocataire ? lotsParId.get(bailDuLocataire.lotId) : null;
   // La caution déjà versée : un nouveau versement s'y ajoute, il ne la remplace pas.
-  const cautionDejaVersee = Number(bailDuLocataire?.cautionVersee) || 0;
 
   const [form, setForm] = useState(() => ({
     ...VIDE,
@@ -130,7 +129,7 @@ export default function LocataireForm() {
           loyerMensuel: String(bailDuLocataire.loyerMensuel || ""),
           dateDebut: bailDuLocataire.dateDebut || VIDE.dateDebut,
           dateFin: bailDuLocataire.dateFin || "",
-          cautionVersee: "",
+          cautionVersee: String(Number(bailDuLocataire.cautionVersee) || ""),
           cautionStatut: bailDuLocataire.cautionStatut || "non-versee",
           cautionSur: bailDuLocataire.cautionSur || "",
           numeroLot: lotDuBail?.numero || "",
@@ -304,7 +303,7 @@ export default function LocataireForm() {
         dateDebut: form.dateDebut,
         dateFin: form.dateFin || null,
         loyerMensuel: loyer,
-        cautionVersee: cautionDejaVersee + (Number(form.cautionVersee) || 0),
+        cautionVersee: Math.max(0, Math.round(Number(form.cautionVersee) || 0)),
         cautionStatut: form.cautionStatut,
         cautionSur: form.cautionSur || "",
         fraisDefaut: champsVersFrais(form.frais),
@@ -541,8 +540,8 @@ export default function LocataireForm() {
         <Card title="Caution">
           <div className="form-grid">
             <Field
-              label={bailDuLocataire ? "Nouveau versement de caution" : "Montant versé"}
-              hint={cautionDejaVersee > 0 ? `Déjà versé : ${formatMoney(cautionDejaVersee)} — ajouté au total` : undefined}
+              label="Montant de la caution versée"
+              hint="Modifiable. Les suppléments de caution encaissés s'y ajoutent automatiquement."
             >
               <TextInput
                 type="number"

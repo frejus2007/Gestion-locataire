@@ -347,6 +347,9 @@ export function AppProvider({ children }) {
       ajouterMois: (bailId, periode) =>
         run(() => db.genererLoyersDepuis(bailId, periode, periode), ["loyers", "baux"]),
 
+      // Charges d'un mois, éditées depuis le relevé. Le loyer n'en fait pas partie.
+      modifierCharges: (loyerId, charges) =>
+        run(() => db.modifierChargesLoyer(loyerId, charges), ["loyers"]),
       removeLoyer: (id) => retirerLigne("loyers", id, () => db.deleteLoyer(id), ["loyers"]),
 
       // Paiements : l'encaissement est affiché tout de suite. Un refus de la base
@@ -523,27 +526,27 @@ export function createSelecteurs(donnees) {
   const estEchu = (loyer, ref) => estEchuPour(loyer, bauxParId.get(loyer.bailId), ref);
 
   /**
-   * Ce que les versements couvrent du **loyer** d'un mois, plafonné au loyer.
-   * Chaque versement est lu séparément : deux règlements partiels du même mois
-   * s'additionnent, chacun avec la part « Loyer » de son propre détail.
+   * Ce qui reste à payer sur un mois, charges comprises : le dû du mois (loyer
+   * et charges) moins tout ce qui lui a été imputé.
    */
-  const couvertSurLoyer = (loyer) => {
-    const loyerVal = loyerSeul(loyer);
-    const total = (paiementsParBail.get(loyer.bailId) || []).reduce(
-      (acc, p) =>
-        acc + couvertParLoyer((p.allocations || []).find((a) => a.loyerId === loyer.id), loyerVal),
+  const resteDuMois = (loyer) => {
+    const du = Number(loyer.montantDu) || loyerSeul(loyer);
+    const paye = (paiementsParBail.get(loyer.bailId) || []).reduce(
+      (s, p) =>
+        s + (p.allocations || [])
+          .filter((a) => a.loyerId === loyer.id)
+          .reduce((t, a) => t + (Number(a.montant) || 0), 0),
       0
     );
-    return Math.min(total, loyerVal);
+    return Math.max(0, du - paye);
   };
 
   /**
-   * Loyers échus dont le **loyer** n'est pas entièrement couvert — la file des
-   * impayés. Le statut du loyer compte les charges : il ne sert pas ici, sinon
-   * une eau impayée ferait passer un mois réglé pour un impayé.
+   * Loyers échus dont il reste à payer quelque chose, loyer ou charges — la file
+   * des impayés. Le statut du loyer ne sert pas ici : il se règle sur le total.
    */
   const impayesDe = (bailId, ref = new Date()) =>
-    loyersDe(bailId).filter((l) => estEchu(l, ref) && loyerSeul(l) - couvertSurLoyer(l) > 0);
+    loyersDe(bailId).filter((l) => estEchu(l, ref) && resteDuMois(l) > 0);
 
   /** Reste dû sur un loyer, compte tenu des paiements déjà alloués. */
   const resteDuLoyer = (loyerId) => {
@@ -564,59 +567,18 @@ export function createSelecteurs(donnees) {
   const resteLoyerSeul = (loyer, payeSurLoyer) =>
     Math.max(0, loyerSeul(loyer) - payeSurLoyer);
 
-/**
-   * La part d'une affectation qui couvre le **loyer**, et non une charge.
-   *
-   * L'encodement porte le détail du mois : on lit la ligne « Loyer » qu'il
-   * contient. Un versement de 2 400 d'eau n'a donc rien soldé du loyer, et la
-   * dette du mois reste entière.
-   *
-   * Un affectation sans détail — les anciens encaissements, enregistrés avant
-   * les sept lignes — retombe sur le montant entier, plafonné au loyer.
-   *
-   * @param {object} affectation  une allocation de paiement
-   * @param {number} loyer         le loyer du mois imputé
-   */
-  const couvertParLoyer = (affectation, loyer) => {
-    const detail = affectation?.detail;
-    if (detail && typeof detail.loyer === "number") {
-      return Math.max(0, Math.min(Number(affectation.montant) || 0, detail.loyer));
-    }
-    return Math.max(0, Math.min(Number(affectation?.montant) || 0, loyer));
-  };
-
   /**
-   * Solde d'un bail : ce qui est échu et impayé, en loyers seuls.
+   * Dette d'un bail : la somme, sur les mois échus, de ce qui reste à payer
+   * pour chaque mois, **charges comprises** (loyer et charges du mois, moins ce
+   * qui lui a été imputé).
    *
-   * Positif = le locataire doit des loyers. Jamais négatif : un versement
-   * supérieur au loyer laisse le locataire à jour, pas créditeur.
-   *
-   * Deux règles, à ne pas confondre :
-   *
-   * 1. Seuls les **loyers** échus comptent. Les mois à venir sont exclus : le
-   *    propriétaire ouvre lui-même chaque mois quand il l'encaisse, et un mois
-   *    non ouvert ne peut pas être impayé.
-   *
-   * 2. Seuls les **loyers** sont dus. Les ordures ménagères, l'eau et
-   *    l'électricité sont saisis par le propriétaire à l'encaissement : elles
-   *    sont flexibles, d'un montant différent chaque mois, et ne doivent donc
-   *    jamais gonfler une dette de loyer.
-   *
-   * Et, symétriquement, **une charge réglée ne solde pas un loyer** : Josue —
-   * loyer 40 000, 2 400 d'eau payée en septembre — voyait cette eau réduire la
-   * dette d'octobre à 37 600. Elle ne soldait rien. C'est à ça que sert le
-   * plafonnement par ligne « Loyer » du détail.
-   *
-   * Le total est ramené à zéro : un locataire ayant versé plus que son loyer
-   * est à jour, pas créditeur.
-   *
-   * La charge reste suivie ailleurs : le relevé du compte et la quittance
-   * l'affichent, et les encaissements l'enregistrent. Elle n'entre
-   * simplement dans aucun calcul de dette.
+   * Seuls les mois échus comptent : un mois à venir n'est pas encore dû. Un
+   * mois payé d'avance ne compte pas non plus. Un mois ne peut jamais être
+   * négatif : un versement supérieur au dû laisse le mois à jour, pas créditeur.
    */
   const soldeBail = (bailId, ref = new Date()) => {
     const dus = (loyersParBail.get(bailId) || []).filter((l) => estEchu(l, ref));
-    return dus.reduce((s, l) => s + Math.max(0, loyerSeul(l) - couvertSurLoyer(l)), 0);
+    return dus.reduce((s, l) => s + resteDuMois(l), 0);
   };
 
   /** Un bail est-il à jour : aucun loyer échu et impayé. */
